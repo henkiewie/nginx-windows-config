@@ -1,0 +1,40 @@
+# Certificates, private keys and credentials never belong in Git.
+certstore/
+simple-acme/
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.cer
+*.cred
+.env
+.env.*
+local-secrets/
+
+# Runtime state, logs, packages, binaries and historical copies.
+logs/
+temp/
+backup*/
+cleanup-archive/
+*.log
+*.log.*
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.exe
+*.dll
+*.old
+*.bak
+*.xml
+
+# Generated web data.
+html/**/CurrentSong.txt
+html/**/NextSong.txt
+html/**/PreviousSongs.txt
+html/**/ny_conditions.html
+
+# Operating-system/editor files.
+.DS_Store
+Thumbs.db
