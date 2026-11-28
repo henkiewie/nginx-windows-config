@@ -13,9 +13,8 @@ It reports:
   - An end-to-end external test of the HTTP-01 renewal path on port 80
 
 .NOTES
-Version 1.2.6 - reports renewal timing from simple-acme settings and verifies
-the active certificate, health, reconciliation, and public HTTP-01 path. The
-normal non-elevated check does not inspect the SYSTEM-owned simple-acme task.
+Version 1.2.7 - adds the exact next simple-acme task check, New York/UTC/Bangkok
+time conversion, renewal-inventory validation, and the latest renewal outcome.
 Check-Host is used automatically when the primary external test is unavailable.
 #>
 
@@ -46,6 +45,50 @@ function Get-LeafCertificate {
     $base64 = $match.Groups['Body'].Value -replace '\s', ''
     $bytes = [Convert]::FromBase64String($base64)
     return New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (,$bytes)
+}
+
+function Format-OperationalTime {
+    param([Parameter(Mandatory)][datetime]$Value)
+
+    $utc = $Value.ToUniversalTime()
+    $newYorkZone = [TimeZoneInfo]::FindSystemTimeZoneById('Eastern Standard Time')
+    $bangkokZone = [TimeZoneInfo]::FindSystemTimeZoneById('SE Asia Standard Time')
+    $newYork = [TimeZoneInfo]::ConvertTimeFromUtc($utc, $newYorkZone)
+    $bangkok = [TimeZoneInfo]::ConvertTimeFromUtc($utc, $bangkokZone)
+
+    return ('New York {0} | UTC {1}Z | Bangkok {2}' -f
+        $newYork.ToString('yyyy-MM-dd HH:mm:ss'),
+        $utc.ToString('yyyy-MM-dd HH:mm:ss'),
+        $bangkok.ToString('yyyy-MM-dd HH:mm:ss'))
+}
+
+function Get-RenewalNames {
+    param([Parameter(Mandatory)]$Renewal)
+
+    $names = @()
+    foreach ($propertyName in @('TargetPluginOptions', 'SourcePluginOptions')) {
+        $optionsProperty = $Renewal.PSObject.Properties[$propertyName]
+        if ($null -eq $optionsProperty -or $null -eq $optionsProperty.Value) {
+            continue
+        }
+        $options = $optionsProperty.Value
+        $commonNameProperty = $options.PSObject.Properties['CommonName']
+        if ($null -ne $commonNameProperty -and $commonNameProperty.Value) {
+            $names += [string]$commonNameProperty.Value
+        }
+        $alternativeNamesProperty = $options.PSObject.Properties['AlternativeNames']
+        if ($null -ne $alternativeNamesProperty -and $alternativeNamesProperty.Value) {
+            $names += @($alternativeNamesProperty.Value | ForEach-Object { [string]$_ })
+        }
+    }
+
+    $lastFriendlyNameProperty = $Renewal.PSObject.Properties['LastFriendlyName']
+    if ($null -ne $lastFriendlyNameProperty -and
+        [string]$lastFriendlyNameProperty.Value -match '\[Manual\]\s+(.+)$') {
+        $names += $Matches[1]
+    }
+
+    return @($names | Where-Object { $_ } | Sort-Object -Unique)
 }
 
 function Test-AcmePort80Reachability {
@@ -249,6 +292,70 @@ catch {
     }
 }
 
+$expectedAcmeExecutable = 'C:\tools\simple-acme\wacs.exe'
+$expectedAcmeBaseUri = 'https://acme-v02.api.letsencrypt.org/'
+$simpleAcmeTask = [PSCustomObject]@{
+    Found      = $false
+    Name       = $null
+    State      = 'Not readable'
+    LastResult = $null
+    LastRun    = $null
+    NextRun    = $null
+    Detail     = $null
+}
+try {
+    $acmeTaskMatches = @()
+    foreach ($candidateTask in @(Get-ScheduledTask -ErrorAction Stop)) {
+        $actionsProperty = $candidateTask.PSObject.Properties['Actions']
+        if ($null -eq $actionsProperty) {
+            continue
+        }
+        foreach ($candidateAction in @($actionsProperty.Value)) {
+            if ($null -eq $candidateAction) {
+                continue
+            }
+            $executeProperty = $candidateAction.PSObject.Properties['Execute']
+            if ($null -eq $executeProperty) {
+                continue
+            }
+            $candidateExecutable = ([string]$executeProperty.Value).Trim().Trim('"').Replace('/', '\')
+            if ([IO.Path]::GetFileName($candidateExecutable) -ine 'wacs.exe') {
+                continue
+            }
+            $argumentsProperty = $candidateAction.PSObject.Properties['Arguments']
+            $candidateArguments = if ($null -ne $argumentsProperty) {
+                [string]$argumentsProperty.Value
+            }
+            else {
+                ''
+            }
+            if ($candidateArguments -match '(?i)(^|\s)--renew(\s|$)' -and
+                $candidateArguments -match [regex]::Escape($expectedAcmeBaseUri)) {
+                $acmeTaskMatches += $candidateTask
+            }
+        }
+    }
+
+    $acmeTaskMatches = @($acmeTaskMatches | Sort-Object TaskPath, TaskName -Unique)
+    if ($acmeTaskMatches.Count -ne 1) {
+        throw "Expected one production simple-acme renewal task, found $($acmeTaskMatches.Count)."
+    }
+    $acmeTaskObject = $acmeTaskMatches[0]
+    $acmeTaskInfo = Get-ScheduledTaskInfo -InputObject $acmeTaskObject -ErrorAction Stop
+    $simpleAcmeTask = [PSCustomObject]@{
+        Found      = $true
+        Name       = $acmeTaskObject.TaskName
+        State      = [string]$acmeTaskObject.State
+        LastResult = [long]$acmeTaskInfo.LastTaskResult
+        LastRun    = $acmeTaskInfo.LastRunTime
+        NextRun    = $acmeTaskInfo.NextRunTime
+        Detail     = $null
+    }
+}
+catch {
+    $simpleAcmeTask.Detail = $_.Exception.Message
+}
+
 if (-not $CertificatePath) {
     $CertificatePath = 'C:\nginx\certstore\remote.selfip.net-chain.pem'
     if (-not (Test-Path -LiteralPath $CertificatePath)) {
@@ -260,6 +367,73 @@ $certificate = Get-LeafCertificate -Path $CertificatePath
 $now = Get-Date
 $daysUntilExpiry = [Math]::Ceiling(($certificate.NotAfter.ToUniversalTime() - $now.ToUniversalTime()).TotalDays)
 $validityDays = [Math]::Round(($certificate.NotAfter.ToUniversalTime() - $certificate.NotBefore.ToUniversalTime()).TotalDays, 1)
+
+$renewalConfigFolder = 'C:\ProgramData\simple-acme\acme-v02.api.letsencrypt.org'
+$renewalInventory = @()
+$renewalInventoryDetail = $null
+try {
+    foreach ($renewalFile in @(Get-ChildItem -LiteralPath $renewalConfigFolder -Filter '*.renewal.json' -File -ErrorAction Stop)) {
+        $renewalJson = Get-Content -LiteralPath $renewalFile.FullName -Raw | ConvertFrom-Json
+        $renewalNames = @(Get-RenewalNames -Renewal $renewalJson)
+        $historyProperty = $renewalJson.PSObject.Properties['History']
+        $history = if ($null -ne $historyProperty) { @($historyProperty.Value) } else { @() }
+        $latestHistory = @($history | Where-Object { $_ } | Sort-Object Date | Select-Object -Last 1)
+        $orderResults = @($history | ForEach-Object {
+            $orderProperty = $_.PSObject.Properties['OrderResults']
+            if ($null -ne $orderProperty) { $orderProperty.Value }
+        })
+        $recordedThumbprints = @(
+            $orderResults | ForEach-Object {
+                $thumbprintProperty = $_.PSObject.Properties['Thumbprint']
+                if ($null -ne $thumbprintProperty -and $thumbprintProperty.Value) {
+                    [string]$thumbprintProperty.Value
+                }
+            }
+        )
+        $latestDate = $null
+        $latestSuccess = $null
+        $latestErrors = @()
+        if ($latestHistory.Count -eq 1) {
+            $dateProperty = $latestHistory[0].PSObject.Properties['Date']
+            if ($null -ne $dateProperty -and $dateProperty.Value) {
+                $latestDate = [datetime]$dateProperty.Value
+            }
+            $successProperty = $latestHistory[0].PSObject.Properties['Success']
+            if ($null -ne $successProperty) {
+                $latestSuccess = [bool]$successProperty.Value
+            }
+            $latestOrderProperty = $latestHistory[0].PSObject.Properties['OrderResults']
+            if ($null -ne $latestOrderProperty) {
+                $latestErrors = @(
+                    @($latestOrderProperty.Value) | ForEach-Object {
+                        $errorsProperty = $_.PSObject.Properties['ErrorMessages']
+                        if ($null -ne $errorsProperty) { @($errorsProperty.Value) }
+                    }
+                )
+            }
+        }
+        $renewalInventory += [PSCustomObject]@{
+            File                    = $renewalFile
+            Names                   = $renewalNames
+            HistoryCount            = @($history | Where-Object { $_ }).Count
+            ActiveThumbprintMatched = $recordedThumbprints -contains $certificate.Thumbprint
+            LatestDate              = $latestDate
+            LatestSuccess           = $latestSuccess
+            LatestErrors            = @($latestErrors | Where-Object { $_ })
+        }
+    }
+}
+catch {
+    $renewalInventoryDetail = $_.Exception.Message
+}
+
+$productionRenewals = @($renewalInventory | Where-Object { 'remote.selfip.net' -in $_.Names })
+$renewalInventoryOkay = (
+    -not $renewalInventoryDetail -and
+    $renewalInventory.Count -eq 1 -and
+    $productionRenewals.Count -eq 1 -and
+    $productionRenewals[0].ActiveThumbprintMatched
+)
 
 $renewalDays = $null
 $renewalDaysRange = 0
@@ -308,6 +482,18 @@ $reconciliationTaskOkay = (
     $reconciliationTask.State -ne 'Not readable' -and
     $reconciliationTask.LastResult -eq 0
 )
+$simpleAcmeScheduleOkay = (
+    $simpleAcmeTask.Found -and
+    $simpleAcmeTask.State -ne 'Disabled' -and
+    $null -ne $simpleAcmeTask.NextRun -and
+    $simpleAcmeTask.NextRun -gt $now
+)
+$simpleAcmeLastResultOkay = $simpleAcmeTask.Found -and $simpleAcmeTask.LastResult -eq 0
+$simpleAcmeLastResultPredatesCertificate = (
+    $simpleAcmeTask.Found -and
+    $null -ne $simpleAcmeTask.LastRun -and
+    $simpleAcmeTask.LastRun -lt $certificate.NotBefore
+)
 
 function Write-CheckResult {
     param(
@@ -325,7 +511,7 @@ function Write-CheckResult {
 }
 
 Write-Host ''
-Write-Host 'Certificate renewal readiness - status script v1.2.5' -ForegroundColor Cyan
+Write-Host 'Certificate renewal readiness - status script v1.2.7' -ForegroundColor Cyan
 Write-Host '=====================================================' -ForegroundColor Cyan
 
 $dateFormat = 'yyyy-MM-dd HH:mm:ss K'
@@ -347,6 +533,7 @@ if ($null -ne $renewalWindowStart) {
     else {
         Write-CheckResult 'INFO' ("Configured renewal eligibility date: {0} ({1} days after issue)." -f $renewalWindowStart.ToString($dateFormat), $renewalDays)
     }
+    Write-CheckResult 'INFO' ("Renewal eligibility in operator time zones: {0}." -f (Format-OperationalTime -Value $renewalWindowStart))
     if ($daysUntilRenewalWindow -gt 0) {
         Write-CheckResult 'INFO' ("The configured renewal window begins in {0} day(s), leaving approximately {1} day(s) before expiry." -f $daysUntilRenewalWindow, $renewalSafetyMargin)
     }
@@ -363,10 +550,74 @@ if ($null -ne $renewalWindowStart) {
     else {
         Write-CheckResult 'INFO' 'ACME Renewal Information (ARI) scheduling is disabled in settings.json.'
     }
-    Write-CheckResult 'INFO' 'Renewal timing is read from simple-acme settings.json; this normal status check does not query the SYSTEM-owned renewal task.'
 }
 else {
     Write-CheckResult 'INFO' 'The configured renewal window could not be calculated from settings.json.'
+}
+
+if ($renewalInventoryOkay) {
+    $productionRenewal = $productionRenewals[0]
+    Write-CheckResult 'OK' ("simple-acme has exactly one active renewal: {0} -> remote.selfip.net; its history contains the active certificate thumbprint." -f $productionRenewal.File.Name)
+    if ($null -ne $productionRenewal.LatestDate) {
+        $latestOutcome = if ($productionRenewal.LatestSuccess) { 'successful' } else { 'failed' }
+        $latestOutcomeText = "Latest renewal operation was $latestOutcome at $((Format-OperationalTime -Value $productionRenewal.LatestDate))."
+        if ($productionRenewal.LatestSuccess) {
+            Write-CheckResult 'OK' $latestOutcomeText
+        }
+        else {
+            $errorSuffix = if ($productionRenewal.LatestErrors.Count -gt 0) {
+                ' Errors: ' + ($productionRenewal.LatestErrors -join '; ')
+            }
+            else {
+                ''
+            }
+            Write-CheckResult 'ERROR' ($latestOutcomeText + $errorSuffix)
+        }
+    }
+}
+else {
+    $inventoryDescription = if ($renewalInventoryDetail) {
+        $renewalInventoryDetail
+    }
+    elseif ($renewalInventory.Count -eq 0) {
+        'No renewal records were found.'
+    }
+    else {
+        ($renewalInventory | ForEach-Object {
+            "{0} -> {1}" -f $_.File.Name, ($_.Names -join ', ')
+        }) -join '; '
+    }
+    Write-CheckResult 'ERROR' ("simple-acme renewal inventory is not the expected single remote.selfip.net record with a matching active thumbprint. {0}" -f $inventoryDescription)
+}
+
+if ($simpleAcmeScheduleOkay) {
+    Write-CheckResult 'OK' ("Next simple-acme automatic check: {0}." -f (Format-OperationalTime -Value $simpleAcmeTask.NextRun))
+    if ($null -ne $renewalWindowStart -and $simpleAcmeTask.NextRun -lt $renewalWindowStart) {
+        Write-CheckResult 'INFO' 'That check is before the configured renewal eligibility date, so it should verify state without replacing the certificate.'
+    }
+    elseif ($null -ne $renewalWindowStart) {
+        Write-CheckResult 'INFO' 'That check is inside the configured renewal period and may request a certificate; ARI can still adjust the server-approved timing.'
+    }
+    Write-CheckResult 'INFO' 'The next check time is exact; the final successful issuance time cannot be guaranteed in advance.'
+}
+elseif ($simpleAcmeTask.Found) {
+    Write-CheckResult 'ERROR' ("The simple-acme task is not ready for a future run. State: {0}; next run: {1}." -f $simpleAcmeTask.State, $simpleAcmeTask.NextRun)
+}
+else {
+    Write-CheckResult 'ERROR' ("The production simple-acme renewal task could not be identified. Detail: {0}" -f $simpleAcmeTask.Detail)
+}
+
+if ($simpleAcmeTask.Found -and $null -ne $simpleAcmeTask.LastRun) {
+    $lastRunText = Format-OperationalTime -Value $simpleAcmeTask.LastRun
+    if ($simpleAcmeLastResultOkay) {
+        Write-CheckResult 'OK' ("Last scheduled simple-acme check: {0}; result 0." -f $lastRunText)
+    }
+    elseif ($simpleAcmeLastResultPredatesCertificate) {
+        Write-CheckResult 'INFO' ("Last scheduled simple-acme result was {0} at {1}, but it predates the active certificate and will be replaced by the next scheduled result." -f $simpleAcmeTask.LastResult, $lastRunText)
+    }
+    else {
+        Write-CheckResult 'ERROR' ("Last scheduled simple-acme check failed with result {0} at {1}." -f $simpleAcmeTask.LastResult, $lastRunText)
+    }
 }
 
 if ($healthLogFile) {
@@ -409,7 +660,19 @@ switch ($portStatus.Result) {
     }
 }
 
-$hasError = (-not $certificateOkay) -or (-not $healthTaskOkay) -or (-not $reconciliationTaskOkay) -or ($portStatus.Result -eq 'FAIL')
+$hasError = (
+    (-not $certificateOkay) -or
+    (-not $healthTaskOkay) -or
+    (-not $reconciliationTaskOkay) -or
+    (-not $renewalInventoryOkay) -or
+    (-not $simpleAcmeScheduleOkay) -or
+    (
+        $simpleAcmeTask.Found -and
+        (-not $simpleAcmeLastResultOkay) -and
+        (-not $simpleAcmeLastResultPredatesCertificate)
+    ) -or
+    ($portStatus.Result -eq 'FAIL')
+)
 $isIncomplete = $portStatus.Result -eq 'UNABLE TO TEST'
 
 Write-Host ''
